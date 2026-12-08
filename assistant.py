@@ -1,6 +1,7 @@
 """Interpret a draft in campus time and attach the effective policy evidence."""
 
 import json
+import math
 import os
 import re
 import urllib.request
@@ -8,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from db import now, one, stamp, transaction
+from db import PG, now, one, stamp, transaction
 
 CAMPUS = timezone(timedelta(hours=5, minutes=30))
 HINT = "Try ‘camera tomorrow from 10:00 to 12:00’ or use YYYY-MM-DD. Times are India Standard Time."
@@ -21,6 +22,18 @@ class Draft(TypedDict, total=False):
     end: str
     clarification: str
     evidence: dict
+
+
+def embeddings(model, strings):
+    """Get vectors for the given strings from the local Ollama server."""
+    request = urllib.request.Request(
+        os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+        + "/api/embed",
+        json.dumps({"model": model, "input": strings}).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.load(response)["embeddings"]
 
 
 def interpret(state):
@@ -116,8 +129,6 @@ assistant = graph.compile()
 
 
 def search(c, question, start, equipment="camera"):
-    from db import PG
-
     p = applicable(c, start, equipment)
     if not p:
         return {
@@ -163,9 +174,6 @@ def search(c, question, start, equipment="camera"):
 
 def policy_answer(c, question, start, equipment="camera"):
     """Answer against passages from the published policy effective at pickup."""
-    import math
-    from db import PG
-
     policy = applicable(c, start, equipment)
     if not policy:
         return {"answer": "No published policy covers that pickup.", "citations": []}
@@ -194,8 +202,6 @@ def policy_answer(c, question, start, equipment="camera"):
     model = os.environ.get("LAB_EMBED_MODEL")
     if model:
         try:
-            from evaluate_search import embeddings
-
             query, *vectors = embeddings(model, [question, *clauses])
             use_pgvector = PG and one(
                 c, "SELECT 1 FROM pg_extension WHERE extname='vector'"

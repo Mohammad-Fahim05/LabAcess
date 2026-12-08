@@ -4,3 +4,7 @@ __pycache__/
 .pgtest/
 .git/
 pg-verification.log
+
+# Local screenshots and runtime logs
+.frames/
+debug.log

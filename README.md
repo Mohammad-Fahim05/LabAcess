@@ -68,18 +68,8 @@ For live language interpretation, start Ollama with an installed local model and
 
 The default accounts are for local demonstration. For a fresh HTTPS deployment, configure LAB_STUDENT_PASSWORD, LAB_STUDENT2_PASSWORD and LAB_STAFF_PASSWORD before the first start, set APP_ENV=production for secure session cookies, and use a persistent PostgreSQL database. Run a single application worker. Health and readiness endpoints are /healthz and /readyz.
 
-## Verification
+## Tests
 
-Run **.\.venv\Scripts\python -m unittest -v** from this folder. By default tests create a temporary SQLite database. To run against PostgreSQL, set TEST_DATABASE_URL to a dedicated disposable database ending in **_test**. The suite clears workflow data there. GitHub Actions is configured to run both variants.
+Run `.\.venv\Scripts\python -m unittest -v`. Tests use a temporary SQLite database. For PostgreSQL, set `TEST_DATABASE_URL` to a disposable database ending in `_test`. GitHub Actions runs both.
 
-All 20 tests passed on local SQLite and in the PostgreSQL 17 Compose deployment. The overlapping pair produced one success and one conflict. One simulated lost-response retry returned the original receipt with zero extra bookings. Publication ordering, training expiry, adjacent slots, rejection, privacy, model timeout and database failure are covered. A Chromium smoke test completed a real student/staff booking across two server restarts, including restoration of the pending approval and the final receipt.
-
-To repeat the optional browser check, install Playwright into the environment, run **python -m playwright install chromium**, and run **python browser_smoke.py** with that environment active. CHROMIUM_PATH can point to an existing Chromium executable.
-
-The synthetic fixture has one applicable policy passage per booking date. The search test verifies four labeled questions and abstention for a fifth. A meaningful hybrid Recall@5 comparison needs a larger labeled collection. There is no public deployment or hosted performance claim.
-## Local measurements
-
-A separate Windows SQLite run used 20 adjacent one-hour requests, one staff approval per request, and one confirmation retry per receipt. It produced 20 bookings from 40 confirmation calls, with zero duplicate writes. P95 was 8.78 ms for offline assistant requests and 11.24 ms for first confirmation. Timings used an in-process FastAPI client and the inclusive sample percentile, so they exclude browser and network time.
-
-**evaluate_search.py** compares PostgreSQL full-text search and hybrid search against eight labeled questions over eight synthetic passages. Run it with DATABASE_URL set to PostgreSQL. Add **--model all-minilm** with the model installed in Ollama for the hybrid run. It uses a temporary table. An installed pgvector extension supplies cosine distance, and plain PostgreSQL can calculate the same cosine score over arrays. Embedding time is excluded from database search timing. The corpus is a small retrieval experiment and does not change the lab's booking rules.
-The measured native PostgreSQL run with all-minilm and array cosine scoring returned the labeled passage in the top five for 2/8 lexical queries and 7/8 hybrid queries. Database search P95 was 20.04 ms and 22.69 ms respectively. The Compose pgvector run reproduced both scores, with search P95 of 2.58 ms lexical and 1.40 ms hybrid across eight questions.
+The tests cover overlapping and adjacent slots, retries, lost responses, policy changes, training expiry, rejection, privacy and failure of the model or database. There is no public deployment yet.

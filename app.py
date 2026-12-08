@@ -1,24 +1,43 @@
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
 import hashlib
+import os
 import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Literal
-from db import EQUIPMENT
-
-Unit = Literal["camera", "tripod", "oscilloscope"]
 from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy.exc import OperationalError, IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
-from assistant import applicable, assistant
-from db import ROOT, digest, lock, now, one, publish, run, seed, stamp, transaction
-from workflow import checkpoint_review
+from assistant import applicable, assistant, policy_answer, search
+from db import (
+    EQUIPMENT,
+    ROOT,
+    digest,
+    lock,
+    now,
+    one,
+    publish,
+    run,
+    seed,
+    stamp,
+    transaction,
+)
 from policy import Approval, Policy, Request, evaluate
+from workflow import checkpoint_review
+
+Unit = Literal["camera", "tripod", "oscilloscope"]
+
+
+def micros(value):
+    """Microseconds since 1970, used by the overlap constraint."""
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (datetime.fromisoformat(value) - epoch) // timedelta(microseconds=1)
 
 
 @asynccontextmanager
@@ -118,7 +137,7 @@ def login(data: Login, response: Response):
             httponly=True,
             samesite="strict",
             max_age=28800,
-            secure=__import__("os").getenv("APP_ENV") == "production",
+            secure=os.getenv("APP_ENV") == "production",
         )
         return {"id": u["id"], "role": u["role"]}
 
@@ -139,6 +158,11 @@ def me(u=Depends(user)):
 @app.get("/")
 def home():
     return FileResponse(ROOT / "index.html")
+
+
+@app.get("/campus-lab.webp", include_in_schema=False)
+def campus_photo():
+    return FileResponse(ROOT / "campus-lab.webp", media_type="image/webp")
 
 
 @app.get("/healthz")
@@ -365,15 +389,6 @@ def confirm(rid: str, u=Depends(user)):
         if status == "ready_to_book":
             try:
                 with c.begin_nested():
-
-                    def micros(value):
-                        from datetime import timezone
-
-                        return (
-                            datetime.fromisoformat(value)
-                            - datetime(1970, 1, 1, tzinfo=timezone.utc)
-                        ) // timedelta(microseconds=1)
-
                     run(
                         c,
                         "INSERT INTO bookings VALUES (:receipt,:id,:eq,:s,:e,:v,:lo,:hi)",
@@ -397,8 +412,6 @@ def confirm(rid: str, u=Depends(user)):
         transition(c, rid, u, status, p["version"] if p else None)
         result = detail(c, rid, u)
     if status != "booked":
-        from fastapi.encoders import jsonable_encoder
-
         return JSONResponse(jsonable_encoder(result), status_code=409)
     return result
 
@@ -468,8 +481,6 @@ def train(student: str, data: Training, u=Depends(user)):
 def search_policy(
     q: str, start: AwareDatetime, equipment: Unit = "camera", u=Depends(user)
 ):
-    from assistant import search
-
     with transaction() as c:
         return search(c, q, stamp(start), equipment)
 
@@ -478,8 +489,6 @@ def search_policy(
 def answer_policy(
     q: str, start: AwareDatetime, equipment: Unit = "camera", u=Depends(user)
 ):
-    from assistant import policy_answer
-
     if not q.strip() or len(q) > 500:
         raise HTTPException(422, "Enter a policy question of up to 500 characters.")
     with transaction() as c:
