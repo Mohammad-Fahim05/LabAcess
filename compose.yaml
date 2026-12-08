@@ -1,0 +1,26 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: labaccess
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: local-demo
+    volumes:
+      - labdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lab -d labaccess"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  web:
+    build: .
+    ports: ["127.0.0.1:${LAB_PORT:-8000}:8000"]
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      LAB_EMBED_MODEL: ${LAB_EMBED_MODEL:-}
+      DATABASE_URL: postgresql+psycopg://lab:local-demo@db/labaccess
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  labdata:

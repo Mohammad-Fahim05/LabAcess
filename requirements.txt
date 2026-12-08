@@ -1,0 +1,8 @@
+alembic==1.20.1
+fastapi==0.165.2
+httpx==0.29.0
+langgraph==1.2.25
+psycopg[binary]==3.3.10
+SQLAlchemy==2.1.10
+uvicorn==0.56.0
+langgraph-checkpoint-sqlite==3.1.3
