@@ -40,18 +40,24 @@ class DeskTests(unittest.TestCase):
     def setUp(self):
         with transaction(True) as c:
             for table in (
+                "closed_receipts",
+                "mail_queue",
                 "review_checkpoints",
                 "audit",
                 "bookings",
                 "approvals",
                 "requests",
                 "sessions",
+                "login_limits",
             ):
                 run(c, "DELETE FROM " + table)
             run(c, "DELETE FROM policies WHERE version>1")
+            run(c, "DELETE FROM equipment_units WHERE id IN ('P-01','P-02')")
+            run(c, "DELETE FROM categories WHERE id='av'")
+            run(c, "DELETE FROM training_types WHERE id='projectors'")
             run(
                 c,
-                "UPDATE training SET valid_until=:t",
+                "UPDATE certifications SET valid_until=:t WHERE kind='camera'",
                 t=stamp(now() + timedelta(days=365)),
             )
         self.a, self.b, self.staff = [
@@ -308,3 +314,175 @@ class DeskTests(unittest.TestCase):
             ).json()["citations"],
             [],
         )
+
+    def test_login_limit_origin_and_production_credentials(self):
+        from db import seed
+
+        invalid = {"username": "student", "password": "incorrect"}
+        for _ in range(5):
+            self.assertEqual(self.host.post("/login", json=invalid).status_code, 401)
+        self.assertEqual(self.host.post("/login", json=invalid).status_code, 429)
+        self.assertEqual(
+            self.a.post(
+                "/logout", headers={"Origin": "https://another.example"}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.a.get("/me").status_code, 200)
+        with patch.dict(
+            os.environ,
+            {"APP_ENV": "production", "LAB_STUDENT_PASSWORD": "a long test credential"},
+        ):
+            with (
+                self.assertRaisesRegex(RuntimeError, "stored demo credential"),
+                transaction(True) as c,
+            ):
+                seed(c)
+
+    def test_reset_revokes_sessions(self):
+        from db import reset_password, one
+
+        with transaction() as c:
+            old = dict(one(c, "SELECT * FROM users WHERE id='student'"))
+        try:
+            reset_password("student", "long replacement credential")
+            self.assertEqual(self.a.get("/me").status_code, 401)
+            self.assertEqual(
+                self.host.post(
+                    "/login",
+                    json={
+                        "username": "student",
+                        "password": "long replacement credential",
+                    },
+                ).status_code,
+                200,
+            )
+        finally:
+            with transaction(True) as c:
+                run(
+                    c,
+                    "UPDATE users SET salt=:s,password=:p WHERE id='student'",
+                    s=old["salt"],
+                    p=old["password"],
+                )
+
+    def test_two_projectors_and_reapplication(self):
+        def save(kind, fields):
+            self.staff.post(
+                "/manage/" + kind, json={"fields": fields}
+            ).raise_for_status()
+
+        save("training-type", {"id": "projectors", "name": "AV training"})
+        save(
+            "category",
+            {
+                "id": "av",
+                "name": "Projector",
+                "training_type": "projectors",
+                "hours": "4",
+                "training": "false",
+                "approval": "true",
+            },
+        )
+        for unit in ("P-01", "P-02"):
+            save(
+                "unit",
+                {
+                    "id": unit,
+                    "name": "Projector",
+                    "category": "av",
+                    "lab": "Media",
+                    "status": "available",
+                },
+            )
+        first = self.create(self.a, {**self.slot, "equipment": "P-01"})
+        version = self.a.get(first).json()["version"]
+        self.vote(first, version, False)
+        again = self.create(self.a, {**self.slot, "equipment": "P-01"})
+        self.assertNotEqual(first, again)
+        self.assertEqual(self.a.get(first).json()["status"], "rejected")
+        other = self.create(self.a, {**self.slot, "equipment": "P-02"})
+        conflict = self.create(self.b, {**self.slot, "equipment": "P-01"})
+        for url in (again, other, conflict):
+            self.vote(url, version)
+        self.assertEqual(self.staff.post(again + "/confirm").status_code, 403)
+        self.a.post(again + "/confirm").raise_for_status()
+        self.a.post(other + "/confirm").raise_for_status()
+        self.assertEqual(self.b.post(conflict + "/confirm").status_code, 409)
+        self.a.post(again + "/loan/cancel").raise_for_status()
+        self.b.post(conflict + "/confirm").raise_for_status()
+        result = self.staff.post(
+            "/manage/unit",
+            json={
+                "fields": {
+                    "id": "P-01",
+                    "name": "Projector",
+                    "category": "av",
+                    "lab": "Media",
+                    "status": "damaged",
+                }
+            },
+        ).json()
+        self.assertIn(conflict.split("/")[-1], [r["id"] for r in result["affected"]])
+
+    def test_csv_rollback_and_staff_permissions(self):
+        data = {"csv_text": "id,name\nother,Other\nother,Duplicate\n"}
+        self.assertEqual(
+            self.a.post("/manage/training-type", json=data).status_code, 403
+        )
+        self.assertEqual(
+            self.staff.post("/manage/training-type", json=data).status_code, 422
+        )
+        with transaction() as c:
+            self.assertEqual(
+                run(c, "SELECT COUNT(*) FROM training_types WHERE id='other'").scalar(),
+                0,
+            )
+
+    def test_overdue_blocks_next_checkout_and_email_failure_is_retryable(self):
+        from db import seed
+        from notifications import process
+
+        with transaction(True) as c:
+            seed(c)
+            run(
+                c, "UPDATE users SET email='student@example.invalid' WHERE id='student'"
+            )
+        a = self.create(self.a)
+        self.vote(a)
+        self.a.post(a + "/confirm").raise_for_status()
+        second_start = self.start + timedelta(hours=1)
+        b = self.create(
+            self.a,
+            {
+                "start": stamp(second_start),
+                "end": stamp(second_start + timedelta(hours=1)),
+            },
+        )
+        self.vote(b)
+        self.a.post(b + "/confirm").raise_for_status()
+        with transaction(True) as c:
+            run(
+                c,
+                "UPDATE sessions SET expires=:t",
+                t=stamp(second_start + timedelta(days=1)),
+            )
+        with patch("app.now", return_value=self.start):
+            self.staff.post(a + "/loan/checkout").raise_for_status()
+        with patch("app.now", return_value=second_start):
+            self.assertTrue(self.staff.get(a).json()["overdue"])
+            self.assertEqual(self.staff.post(b + "/loan/checkout").status_code, 409)
+            self.staff.post(a + "/loan/return").raise_for_status()
+            self.staff.post(b + "/loan/checkout").raise_for_status()
+        with (
+            patch("notifications.deliver", side_effect=OSError("SMTP offline")),
+            self.assertLogs(level="ERROR"),
+        ):
+            self.assertGreater(process(), 0)
+        self.assertIsNotNone(self.a.get(b).json()["receipt"])
+        with patch("notifications.deliver") as send:
+            self.assertEqual(process(), 0)
+            self.assertGreater(send.call_count, 0)
+            send.reset_mock()
+            self.assertEqual(process(), 0)
+            send.assert_not_called()

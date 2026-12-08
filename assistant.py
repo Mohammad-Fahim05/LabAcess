@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from db import PG, now, one, stamp, transaction
+from db import PG, now, one, run, stamp, transaction
 
 CAMPUS = timezone(timedelta(hours=5, minutes=30))
 HINT = "Try ‘camera tomorrow from 10:00 to 12:00’ or use YYYY-MM-DD. Times are India Standard Time."
@@ -38,6 +38,25 @@ def embeddings(model, strings):
 
 def interpret(state):
     message = state["message"].strip().lower()
+    with transaction() as c:
+        units = (
+            run(
+                c,
+                "SELECT id,name FROM equipment_units WHERE status='available' ORDER BY id",
+            )
+            .mappings()
+            .all()
+        )
+    aliases = {row["id"].lower(): row["id"] for row in units}
+    for row in units:
+        name = row["name"].lower()
+        if sum(other["name"].lower() == name for other in units) == 1:
+            aliases.setdefault(name, row["id"])
+    if not aliases:
+        return {"clarification": "No equipment is currently available."}
+    pattern = "|".join(
+        re.escape(alias) for alias in sorted(aliases, key=len, reverse=True)
+    )
     if os.getenv("LAB_MODEL"):
         body = {
             "model": os.environ["LAB_MODEL"],
@@ -51,7 +70,9 @@ def interpret(state):
                 "required": ["equipment", "date", "pickup", "return"],
             },
             "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 128},
-            "prompt": "Extract this booking as JSON. equipment must be camera, tripod, or oscilloscope. date must be YYYY-MM-DD. pickup and return must each be HH:MM in 24-hour time. Use an empty string for any unknown field. Today in India is "
+            "prompt": "Extract this booking as JSON. equipment must be an asset from "
+            + ", ".join(aliases)
+            + ". date must be YYYY-MM-DD. pickup and return must each be HH:MM in 24-hour time. Use an empty string for any unknown field. Today in India is "
             + str(now().astimezone(CAMPUS).date())
             + ". User: "
             + message,
@@ -73,7 +94,9 @@ def interpret(state):
                 "clarification": "Local model unavailable. Retry or enter dates in the form."
             }
     match = re.fullmatch(
-        r"(?:.*?\b)?(camera(?: kit)?|tripod|oscilloscope)\s+(?:on )?(today|tomorrow|\d{4}-\d\d-\d\d)\s+(?:from\s+)?(\d{1,2}:\d\d)\s*(?:to|until|-)\s*(\d{1,2}:\d\d)[.!?]?",
+        r"(?:.*?\b)?("
+        + pattern
+        + r")\s+(?:on )?(today|tomorrow|\d{4}-\d\d-\d\d)\s+(?:from\s+)?(\d{1,2}:\d\d)\s*(?:to|until|-)\s*(\d{1,2}:\d\d)[.!?]?",
         message if isinstance(message, str) else "",
         re.I,
     )
@@ -95,7 +118,7 @@ def interpret(state):
                 datetime.combine(date, datetime.strptime(clock, "%H:%M").time(), CAMPUS)
             )
 
-        return {"equipment": unit.split()[0], "start": at(start), "end": at(end)}
+        return {"equipment": aliases[unit.lower()], "start": at(start), "end": at(end)}
     except ValueError:
         return {"clarification": HINT}
 
@@ -103,7 +126,7 @@ def interpret(state):
 def applicable(c, start, equipment="camera"):
     return one(
         c,
-        "SELECT * FROM policies WHERE equipment=:eq AND effective<=:s ORDER BY effective DESC,version DESC LIMIT 1",
+        "SELECT * FROM policies WHERE equipment=(SELECT category FROM equipment_units WHERE id=:eq) AND effective<=:s ORDER BY effective DESC,version DESC LIMIT 1",
         s=start,
         eq=equipment,
     )

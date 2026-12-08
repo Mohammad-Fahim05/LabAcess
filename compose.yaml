@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: labaccess
       POSTGRES_USER: lab
-      POSTGRES_PASSWORD: local-demo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-demo}
     volumes:
       - labdata:/var/lib/postgresql/data
     healthcheck:
@@ -16,9 +16,19 @@ services:
     build: .
     ports: ["127.0.0.1:${LAB_PORT:-8000}:8000"]
     environment:
+      APP_ENV: ${APP_ENV:-development}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      LAB_STAFF_PASSWORD: ${LAB_STAFF_PASSWORD:-staff-demo}
+      LAB_STUDENT_PASSWORD: ${LAB_STUDENT_PASSWORD:-student-demo}
+      LAB_STUDENT2_PASSWORD: ${LAB_STUDENT2_PASSWORD:-student2-demo}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       LAB_EMBED_MODEL: ${LAB_EMBED_MODEL:-}
-      DATABASE_URL: postgresql+psycopg://lab:local-demo@db/labaccess
+      DATABASE_URL: postgresql+psycopg://lab:${POSTGRES_PASSWORD:-local-demo}@db/labaccess
     depends_on:
       db:
         condition: service_healthy

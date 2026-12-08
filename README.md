@@ -1,6 +1,6 @@
 # LabAccess · Campus equipment booking
 
-Book a campus camera, tripod, or oscilloscope and see the rule behind each decision. Students can describe a loan in everyday language. Staff review requests, and the desk checks training, policy, and availability again before issuing a receipt.
+Book an individually tagged campus asset and see the rule behind each decision. Students can describe a loan in everyday language. Staff review requests, and the desk checks training, policy, and availability again before issuing a receipt.
 
 ![LabAccess walkthrough showing the sunlit lab homepage, student booking desk, staff review, and confirmed receipt](demo.gif)
 
@@ -84,8 +84,33 @@ Run the suite after the Windows launcher has installed dependencies.
 .\.venv\Scripts\python -m unittest -v
 ```
 
-The suite contains 20 tests. GitHub Actions runs it on SQLite and PostgreSQL, including competing confirmations, lost responses, stale approvals, and training expiry. Local PostgreSQL tests require a disposable database with a name ending in `_test`, supplied through `TEST_DATABASE_URL`. [CI workflow](.github/workflows/tests.yml)
+The suite contains 26 tests, including an upgrade from a populated v1 database. GitHub Actions runs it on SQLite and PostgreSQL, including competing confirmations, lost responses, stale approvals, and training expiry. Local PostgreSQL tests require a disposable database with a name ending in `_test`, supplied through `TEST_DATABASE_URL`. [CI workflow](.github/workflows/tests.yml)
 
-## Roadmap
 
-The current release is a local demonstration with three predefined equipment types and demo accounts. The next milestones are production credential checks and login throttling, followed by staff-managed equipment categories and individually tagged units. Cancellation, checkout, returns, maintenance, notifications, and a hosted pilot are planned.
+## Staff desk and loan lifecycle
+
+Open **Manage inventory and students**. Create a training type, then a category with its policy and training type. Add physical units with independent asset tags, names, lab locations, and status. The booking form and assistant read the catalog from the database. CSV import accepts the same field names shown on the form and rolls back the entire import if a row fails. **Current records** lists the IDs to use. For example, after creating the category `projectors`, import these units:
+
+```csv
+id,name,category,lab,status
+AV-01,Projector,projectors,Media lab,available
+AV-02,Projector,projectors,Media lab,available
+```
+
+Staff approve or reject. The student who owns the request confirms. A rejection permits a new application for the same slot and keeps the old history. Staff check out during the booked window and record returns. Cancellation releases the reservation. An outstanding checkout blocks the next checkout even when its scheduled end has passed. Changing a unit to maintenance, damaged or retired lists affected bookings and prevents further confirmation and checkout.
+
+## Production and recovery
+
+Set `APP_ENV=production` and supply distinct strong bootstrap passwords for `LAB_STUDENT_PASSWORD`, `LAB_STUDENT2_PASSWORD`, and `LAB_STAFF_PASSWORD` in the host's secret settings. Startup checks both configuration and stored demo hashes. For an existing database, an operator can run `python db.py USERNAME` in the configured environment to reset a password. The prompt hides the password, and the reset invalidates the user's sessions. The web server uses secure session cookies in production and checks browser origins on writes. Five failed attempts per username or thirty per peer address block further login attempts during the 15-minute window. Configure trusted proxy forwarding on the host for accurate peer addresses.
+
+[render.yaml](render.yaml) describes a Render web service named **labaccess** and PostgreSQL 17. The generated HTTPS hostname is used for origin checks. Health and database readiness are available at `/healthz` and `/readyz`. In the Render dashboard choose New → Blueprint, connect this repository, and enter the three bootstrap secrets. Use the HTTPS URL assigned by Render. Mail secrets belong on the separate authorized worker. The hosted configuration uses offline interpretation and lexical retrieval. The Compose configuration supports the optional local Ollama and pgvector path.
+
+**Email.** Set a student's email in the staff desk. Approval and rejection enqueue an event in the booking transaction. Run `python notifications.py` hourly on a scheduler that can reach both the database and Resend. Configure `SMTP_HOST=smtp.resend.com`, `SMTP_PORT=587`, `SMTP_USER=resend`, the API key in `SMTP_PASSWORD`, and a verified sender in `SMTP_FROM`. The script uses STARTTLS, queues reminders for checked-out equipment due within 24 hours or already overdue, and retries unsent events. A crash after SMTP accepts a message and before its delivery record commits can cause a repeated email. Free Render web services block outbound port 587. Run the mail job on an authorized SMTP-capable host. [Render networking limits](https://render.com/docs/free)
+
+**Backups.** For local Compose, run `python backup.py BACKUP_DIRECTORY` from the project folder. To restore to a fresh disposable database, use `pg_restore --exit-on-error -d DATABASE archive.dump`. For a hosted database, the daily GitHub Actions workflow requires an external TLS connection string in the repository secret `BACKUP_DATABASE_URL` and a separate long random `BACKUP_ENCRYPTION_KEY`. Keep a recovery copy of that key. It stores an encrypted archive for seven days. Decrypt with `gpg --output archive.dump --decrypt labaccess.dump.gpg`, then use pg_restore. [Backup workflow](.github/workflows/backup.yml)
+
+## Verification and pilot
+
+The SQLite and PostgreSQL suites cover duplicate and adjacent bookings, retries after a lost response, stale approval, credential checks, unit-specific conflicts, application after rejection, CSV rollback, overdue checkout, and mail failure. A local Chromium run created a projector through the staff UI, drafted and approved a loan, and obtained a receipt. A separate PostgreSQL restore recovered that receipt in a fresh database.
+
+For the classmate pilot, use synthetic accounts. Have one reviewer create a unit and two students request overlapping times. Record whether they can explain the approval, conflict and receipt without assistance. The Blueprint is prepared for dashboard deployment. Live mail delivery on the separate SMTP host, hosted restore, and classmate feedback still require verification.

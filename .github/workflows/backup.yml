@@ -1,0 +1,28 @@
+name: Daily PostgreSQL backup
+on:
+  schedule:
+    - cron: '20 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    env:
+      PGDATABASE: ${{ secrets.BACKUP_DATABASE_URL }}
+      BACKUP_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+    steps:
+      - name: Export and encrypt database
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${PGDATABASE:?Configure BACKUP_DATABASE_URL}"
+          : "${BACKUP_KEY:?Configure BACKUP_ENCRYPTION_KEY}"
+          umask 077
+          docker run --rm -e PGDATABASE postgres:17 pg_dump --format=custom | \
+            gpg --batch --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output labaccess.dump.gpg 3<<<"$BACKUP_KEY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: labaccess-backup-${{ github.run_id }}
+          path: labaccess.dump.gpg
+          retention-days: 7

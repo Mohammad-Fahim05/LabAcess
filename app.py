@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -9,15 +10,16 @@ from uuid import uuid4
 from alembic import command
 from alembic.config import Config
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from starlette.requests import Request as HTTPRequest
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from assistant import applicable, assistant, policy_answer, search
 from db import (
-    EQUIPMENT,
     ROOT,
+    PG,
     digest,
     lock,
     now,
@@ -31,7 +33,7 @@ from db import (
 from policy import Approval, Policy, Request, evaluate
 from workflow import checkpoint_review
 
-Unit = Literal["camera", "tripod", "oscilloscope"]
+Unit = str
 
 
 def micros(value):
@@ -51,8 +53,29 @@ async def lifespan(_):
 app = FastAPI(title="LabAccess", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def check_browser_origin(request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        expected = os.getenv("PUBLIC_ORIGIN") or (
+            "https://" + os.environ["RENDER_EXTERNAL_HOSTNAME"]
+            if os.getenv("RENDER_EXTERNAL_HOSTNAME")
+            else str(request.base_url).rstrip("/")
+        )
+        if (origin and origin != expected) or request.headers.get(
+            "sec-fetch-site"
+        ) == "cross-site":
+            return JSONResponse(
+                {"detail": "Cross-site request denied."}, status_code=403
+            )
+    return await call_next(request)
+
+
 @app.exception_handler(OperationalError)
 async def unavailable(_, err):
+    logging.getLogger("labaccess").error(
+        "Database operation failed (%s)", type(err.orig).__name__
+    )
     return JSONResponse(
         {"detail": "Database unavailable. Retry shortly."}, status_code=503
     )
@@ -115,13 +138,47 @@ def role(u, required):
 
 
 @app.post("/login")
-def login(data: Login, response: Response):
+def login(data: Login, response: Response, request: HTTPRequest):
     with transaction(True) as c:
-        u = one(c, "SELECT * FROM users WHERE id=:n", n=data.username)
-        if not u or not secrets.compare_digest(
-            digest(data.password, u["salt"]), u["password"]
-        ):
-            raise HTTPException(401, "Invalid credentials.")
+        instant = now()
+        expires = stamp(instant + timedelta(minutes=15))
+        run(c, "DELETE FROM login_limits WHERE expires<=:t", t=stamp(instant))
+        peer = request.client.host if request.client else "unknown"
+        buckets = [
+            (token_hash("ip:" + peer), 30),
+            (token_hash("user:" + data.username), 5),
+        ]
+        for bucket, limit in buckets:
+            # The upsert serializes concurrent attempts for this key on PostgreSQL.
+            count = run(
+                c,
+                """INSERT INTO login_limits VALUES (:b,0,:e)
+                ON CONFLICT(bucket) DO UPDATE SET bucket=excluded.bucket
+                RETURNING failures""",
+                b=bucket,
+                e=expires,
+            ).scalar_one()
+            if count >= limit:
+                return JSONResponse(
+                    {"detail": "Too many sign-in attempts. Try again later."},
+                    status_code=429,
+                    headers={"Retry-After": "900"},
+                )
+        u = one(
+            c,
+            "SELECT * FROM users WHERE id=:n" + (" FOR UPDATE" if PG else ""),
+            n=data.username,
+        )
+        actual = digest(data.password, u["salt"] if u else "00" * 16)
+        if not u or not secrets.compare_digest(actual, u["password"]):
+            for bucket, _ in buckets:
+                run(
+                    c,
+                    "UPDATE login_limits SET failures=failures+1 WHERE bucket=:b",
+                    b=bucket,
+                )
+            return JSONResponse({"detail": "Invalid credentials."}, status_code=401)
+        run(c, "DELETE FROM login_limits WHERE bucket=:b", b=buckets[1][0])
         token = secrets.token_urlsafe(32)
         run(c, "DELETE FROM sessions WHERE expires<=:e", e=stamp(now()))
         run(
@@ -137,7 +194,7 @@ def login(data: Login, response: Response):
             httponly=True,
             samesite="strict",
             max_age=28800,
-            secure=os.getenv("APP_ENV") == "production",
+            secure=os.getenv("APP_ENV", "").lower() == "production",
         )
         return {"id": u["id"], "role": u["role"]}
 
@@ -157,6 +214,11 @@ def me(u=Depends(user)):
 
 @app.get("/")
 def home():
+    if os.getenv("APP_ENV", "").lower() == "production":
+        page = (ROOT / "index.html").read_text(encoding="utf-8")
+        start = page.index('<details id="demoAccounts">')
+        end = page.index("</details>", start) + len("</details>")
+        return HTMLResponse(page[:start] + page[end:])
     return FileResponse(ROOT / "index.html")
 
 
@@ -185,19 +247,42 @@ def get_request(c, rid, u):
     return r
 
 
+def require_unit(c, unit):
+    row = one(
+        c,
+        "SELECT u.*,k.training_type FROM equipment_units u JOIN categories k ON k.id=u.category WHERE u.id=:id",
+        id=unit,
+    )
+    if not row:
+        raise HTTPException(404, "Unknown asset tag.")
+    return row
+
+
+@app.get("/inventory")
+def inventory(u=Depends(user)):
+    with transaction() as c:
+        return (
+            run(
+                c,
+                "SELECT u.*,k.name AS category_name,k.training_type FROM equipment_units u JOIN categories k ON k.id=u.category ORDER BY k.name,u.id",
+            )
+            .mappings()
+            .all()
+        )
+
+
 def decision(c, r):
     p = applicable(c, r["starts"], r["equipment"])
     if not p:
         return "no_policy", None
-    training = (
-        one(c, "SELECT valid_until FROM training WHERE owner=:n", n=r["owner"])
-        if r["equipment"] == "camera"
-        else one(
-            c,
-            "SELECT valid_until FROM equipment_training WHERE owner=:n AND equipment=:eq",
-            n=r["owner"],
-            eq=r["equipment"],
-        )
+    unit = require_unit(c, r["equipment"])
+    if unit["status"] != "available":
+        return "unit_unavailable", p
+    training = one(
+        c,
+        "SELECT valid_until FROM certifications WHERE owner=:n AND kind=:kind",
+        n=r["owner"],
+        kind=unit["training_type"],
     )
     a = one(
         c,
@@ -244,7 +329,12 @@ def transition(c, rid, u, status, version):
 def detail(c, rid, u):
     r = dict(get_request(c, rid, u))
     r["policy"] = one(c, "SELECT * FROM policies WHERE version=:v", v=r["version"])
-    r["receipt"] = run(c, "SELECT receipt FROM bookings WHERE req=:id", id=rid).scalar()
+    r["overdue"] = r["status"] == "checked_out" and r["ends"] <= stamp(now())
+    r["receipt"] = run(
+        c,
+        "SELECT receipt FROM bookings WHERE req=:id UNION ALL SELECT receipt FROM closed_receipts WHERE req=:id",
+        id=rid,
+    ).scalar()
     r["history"] = (
         run(
             c,
@@ -267,6 +357,7 @@ def availability(
     if end <= start:
         raise HTTPException(422, "End must follow start.")
     with transaction() as c:
+        unit = require_unit(c, equipment)
         booked = (
             run(
                 c,
@@ -279,8 +370,8 @@ def availability(
             .all()
         )
         return {
-            "equipment": EQUIPMENT[equipment],
-            "available": not booked,
+            "equipment": unit["name"],
+            "available": not booked and unit["status"] == "available",
             "booked": booked,
         }
 
@@ -295,10 +386,11 @@ def create(slot: Slot, u=Depends(user)):
     role(u, "student")
     with transaction(True) as c:
         lock(c)
+        require_unit(c, slot.equipment)
         s, e = stamp(slot.start), stamp(slot.end)
         existing = one(
             c,
-            "SELECT id FROM requests WHERE owner=:u AND equipment=:eq AND starts=:s AND ends=:e",
+            "SELECT id FROM requests WHERE owner=:u AND equipment=:eq AND starts=:s AND ends=:e AND status NOT IN ('rejected','cancelled')",
             eq=slot.equipment,
             u=u["id"],
             s=s,
@@ -352,7 +444,8 @@ def approve(rid: str, vote: Vote, u=Depends(user)):
         r = get_request(c, rid, u)
         status, p = decision(c, r)
         if (
-            r["status"] in ("booked", "rejected")
+            r["status"]
+            in ("booked", "checked_out", "returned", "cancelled", "rejected")
             or not p
             or p["version"] != vote.version
             or status not in ("approval_required", "approval_stale")
@@ -373,18 +466,20 @@ def approve(rid: str, vote: Vote, u=Depends(user)):
             t=stamp(now()),
         )
         transition(c, rid, u, result, vote.version)
+        enqueue_mail(c, r, result)
         return detail(c, rid, u)
 
 
 @app.post("/requests/{rid}/confirm")
 def confirm(rid: str, u=Depends(user)):
+    role(u, "student")
     with transaction(True) as c:
         lock(c)
         r = get_request(c, rid, u)
-        if r["status"] == "booked":
+        if r["status"] in ("booked", "checked_out", "returned"):
             return detail(c, rid, u)
-        if r["status"] == "rejected":
-            raise HTTPException(409, "Staff rejected this request.")
+        if r["status"] in ("rejected", "cancelled"):
+            raise HTTPException(409, "This request is closed.")
         status, p = decision(c, r)
         if status == "ready_to_book":
             try:
@@ -421,13 +516,14 @@ def new_policy(rules: Rules, u=Depends(user)):
     role(u, "staff")
     with transaction(True) as c:
         lock(c)
+        category = require_unit(c, rules.equipment)["category"]
         v = publish(
             c,
             stamp(rules.effective),
             rules.training,
             rules.approval,
             rules.hours,
-            rules.equipment,
+            category,
         )
         run(
             c,
@@ -447,21 +543,14 @@ def train(student: str, data: Training, u=Depends(user)):
         lock(c)
         if not one(c, "SELECT id FROM users WHERE role='student' AND id=:n", n=student):
             raise HTTPException(404, "Unknown student.")
-        if data.equipment == "camera":
-            run(
-                c,
-                "UPDATE training SET valid_until=:e WHERE owner=:n",
-                e=stamp(data.valid_until),
-                n=student,
-            )
-        else:
-            run(
-                c,
-                "INSERT INTO equipment_training VALUES (:n,:eq,:e) ON CONFLICT(owner,equipment) DO UPDATE SET valid_until=excluded.valid_until",
-                n=student,
-                eq=data.equipment,
-                e=stamp(data.valid_until),
-            )
+        kind = require_unit(c, data.equipment)["training_type"]
+        run(
+            c,
+            "INSERT INTO certifications VALUES (:n,:kind,:e) ON CONFLICT(owner,kind) DO UPDATE SET valid_until=excluded.valid_until",
+            n=student,
+            kind=kind,
+            e=stamp(data.valid_until),
+        )
         run(
             c,
             "INSERT INTO audit VALUES (:id,NULL,:u,:a,NULL,:t)",
@@ -493,3 +582,229 @@ def answer_policy(
         raise HTTPException(422, "Enter a policy question of up to 500 characters.")
     with transaction() as c:
         return policy_answer(c, q, stamp(start), equipment)
+
+
+def enqueue_mail(c, r, event):
+    email = run(c, "SELECT email FROM users WHERE id=:n", n=r["owner"]).scalar()
+    if email:
+        run(
+            c,
+            "INSERT INTO mail_queue VALUES (:id,:to,:subject,:body,NULL) ON CONFLICT DO NOTHING",
+            id=f"{r['id']}:{event}:{r['version']}",
+            to=email,
+            subject=f"LabAccess: {event}",
+            body=f"{r['equipment']} | {r['starts']} to {r['ends']}. Request {r['id']}: {event}.",
+        )
+
+
+@app.post("/requests/{rid}/loan/{action}")
+def loan(rid: str, action: Literal["cancel", "checkout", "return"], u=Depends(user)):
+    if action != "cancel":
+        role(u, "staff")
+    with transaction(True) as c:
+        lock(c)
+        r = get_request(c, rid, u)
+        status = r["status"]
+        if action == "cancel":
+            if status in ("checked_out", "returned", "rejected", "cancelled"):
+                raise HTTPException(409, "Request already closed or checked out.")
+            run(
+                c,
+                "INSERT INTO closed_receipts SELECT req,receipt FROM bookings WHERE req=:id",
+                id=rid,
+            )
+            run(c, "DELETE FROM bookings WHERE req=:id", id=rid)
+            target = "cancelled"
+        elif action == "checkout":
+            if status != "booked" or not r["starts"] <= stamp(now()) < r["ends"]:
+                raise HTTPException(
+                    409, "Checkout requires a confirmed booking in its pickup window."
+                )
+            if require_unit(c, r["equipment"])["status"] != "available" or one(
+                c,
+                "SELECT id FROM requests WHERE equipment=:eq AND status='checked_out'",
+                eq=r["equipment"],
+            ):
+                raise HTTPException(409, "Unit is blocked or has an outstanding loan.")
+            target = "checked_out"
+        else:
+            if status != "checked_out":
+                raise HTTPException(409, "Only checked-out items can be returned.")
+            target = "returned"
+        transition(c, rid, u, target, r["version"])
+        return detail(c, rid, u)
+
+
+class ManagementInput(BaseModel):
+    fields: dict[str, str] = Field(default_factory=dict)
+    csv_text: str = Field(default="", max_length=200000)
+
+
+@app.post("/manage/{kind}")
+def manage(
+    kind: Literal["category", "unit", "student", "certification", "training-type"],
+    data: ManagementInput,
+    u=Depends(user),
+):
+    import csv
+    import io
+    from db import validate_password
+
+    role(u, "staff")
+    affected = []
+    try:
+        rows = (
+            csv.DictReader(io.StringIO(data.csv_text), strict=True)
+            if data.csv_text
+            else [data.fields]
+        )
+        count = 0
+        with transaction(True) as c:
+            lock(c)
+            for count, row in enumerate(rows, 1):
+
+                def field(key):
+                    value = row.get(key, "")
+                    if not value or not value.strip() or len(value) > 256:
+                        raise ValueError(f"Row {count}: check {key}.")
+                    return value.strip()
+
+                key = field("id")
+                if kind == "training-type":
+                    run(
+                        c,
+                        "INSERT INTO training_types VALUES (:id,:n)",
+                        id=key,
+                        n=field("name"),
+                    )
+                elif kind == "category":
+                    kind_id = field("training_type")
+                    hours = int(field("hours"))
+                    if not 1 <= hours <= 168:
+                        raise ValueError("Hours must be between 1 and 168.")
+
+                    def flag(key):
+                        value = field(key).lower()
+                        if value not in ("true", "false"):
+                            raise ValueError(f"{key} must be true or false.")
+                        return value == "true"
+
+                    run(
+                        c,
+                        "INSERT INTO categories VALUES (:id,:n,:k)",
+                        id=key,
+                        n=field("name"),
+                        k=kind_id,
+                    )
+                    publish(
+                        c, stamp(now()), flag("training"), flag("approval"), hours, key
+                    )
+                elif kind == "unit":
+                    status = field("status")
+                    if status not in ("available", "maintenance", "damaged", "retired"):
+                        raise ValueError("Invalid unit status.")
+                    category = field("category")
+                    existing = one(
+                        c, "SELECT category FROM equipment_units WHERE id=:id", id=key
+                    )
+                    if existing and existing["category"] != category:
+                        raise ValueError(
+                            "An existing asset tag must keep its category."
+                        )
+                    run(
+                        c,
+                        """INSERT INTO equipment_units(id,name,category,lab,status) VALUES (:id,:n,:cat,:lab,:s)
+                      ON CONFLICT(id) DO UPDATE SET name=excluded.name,lab=excluded.lab,status=excluded.status""",
+                        id=key,
+                        n=field("name"),
+                        cat=category,
+                        lab=field("lab"),
+                        s=status,
+                    )
+                    if status != "available":
+                        affected.extend(
+                            run(
+                                c,
+                                "SELECT id,owner,starts,ends FROM requests WHERE equipment=:id AND ends>:t AND status IN ('booked','approved','checked_out')",
+                                id=key,
+                                t=stamp(now()),
+                            )
+                            .mappings()
+                            .all()
+                        )
+                elif kind == "student":
+                    email = field("email")
+                    if "@" not in email or any(x in email for x in ("\r", "\n", ",")):
+                        raise ValueError("Enter one email address.")
+                    if one(
+                        c,
+                        "SELECT id FROM users WHERE id=:id AND role='student'",
+                        id=key,
+                    ):
+                        run(
+                            c, "UPDATE users SET email=:e WHERE id=:id", e=email, id=key
+                        )
+                    else:
+                        password = field("password")
+                        validate_password(password)
+                        salt = secrets.token_hex(16)
+                        run(
+                            c,
+                            "INSERT INTO users(id,role,salt,password,email) VALUES (:id,'student',:s,:p,:e)",
+                            id=key,
+                            s=salt,
+                            p=digest(password, salt),
+                            e=email,
+                        )
+                else:
+                    if not one(
+                        c,
+                        "SELECT id FROM users WHERE id=:id AND role='student'",
+                        id=key,
+                    ):
+                        raise ValueError("Unknown student.")
+                    expires = datetime.fromisoformat(field("valid_until"))
+                    if expires.utcoffset() is None:
+                        raise ValueError("Include the timezone in valid_until.")
+                    run(
+                        c,
+                        "INSERT INTO certifications VALUES (:id,:kind,:e) ON CONFLICT(owner,kind) DO UPDATE SET valid_until=excluded.valid_until",
+                        id=key,
+                        kind=field("training_type"),
+                        e=stamp(expires),
+                    )
+                run(
+                    c,
+                    "INSERT INTO audit VALUES (:id,NULL,:u,:a,NULL,:t)",
+                    id=str(uuid4()),
+                    u=u["id"],
+                    a=f"Managed {kind} {key}",
+                    t=stamp(now()),
+                )
+            if not count:
+                raise ValueError("Provide at least one data row.")
+    except (ValueError, csv.Error, IntegrityError) as exc:
+        raise HTTPException(
+            422,
+            str(exc)
+            if not isinstance(exc, IntegrityError)
+            else f"Row {count}: duplicate identifier or unknown reference.",
+        ) from exc
+    return {"saved": count, "affected": affected}
+
+
+@app.get("/manage/{kind}")
+def management_records(
+    kind: Literal["category", "unit", "student", "certification", "training-type"],
+    u=Depends(user),
+):
+    role(u, "staff")
+    queries = {
+        "unit": "SELECT id,name,category,lab,status FROM equipment_units ORDER BY id",
+        "category": "SELECT id,name,training_type FROM categories ORDER BY name",
+        "training-type": "SELECT id,name FROM training_types ORDER BY name",
+        "student": "SELECT id,email FROM users WHERE role='student' ORDER BY id",
+        "certification": "SELECT owner AS id,kind AS training_type,valid_until FROM certifications ORDER BY owner,kind",
+    }
+    with transaction() as c:
+        return run(c, queries[kind]).mappings().all()

@@ -11,7 +11,9 @@ from sqlalchemy import create_engine, event, text
 
 ROOT = Path(__file__).resolve().parent
 engine = create_engine(
-    os.getenv("DATABASE_URL", "sqlite:///" + (ROOT / "labaccess.db").as_posix()),
+    os.getenv(
+        "DATABASE_URL", "sqlite:///" + (ROOT / "labaccess.db").as_posix()
+    ).replace("postgresql://", "postgresql+psycopg://", 1),
     pool_pre_ping=True,
 )
 PG = engine.dialect.name == "postgresql"
@@ -50,7 +52,7 @@ def transaction(write=False):
 
 
 def lock(c):
-    run(c, "SELECT id FROM equipment WHERE id='camera'" + (" FOR UPDATE" if PG else ""))
+    run(c, "SELECT id FROM desk_lock WHERE id=1" + (" FOR UPDATE" if PG else ""))
 
 
 def digest(password, salt):
@@ -99,10 +101,11 @@ EQUIPMENT = {"camera": "Camera kit", "tripod": "Tripod", "oscilloscope": "Oscill
 
 def publish(c, effective, training, approval, hours, equipment="camera"):
     version = run(c, "SELECT COALESCE(MAX(version),0)+1 FROM policies").scalar_one()
+    name = run(c, "SELECT name FROM categories WHERE id=:id", id=equipment).scalar_one()
     citation = (
-        f"{EQUIPMENT[equipment]} loans last up to {hours} hours. "
+        f"{name} loans last up to {hours} hours. "
         + (
-            f"{EQUIPMENT[equipment]} safety training must cover the full loan. "
+            f"{name} safety training must cover the full loan. "
             if training
             else "No training required. "
         )
@@ -122,36 +125,91 @@ def publish(c, effective, training, approval, hours, equipment="camera"):
     return version
 
 
+DEMO_ACCOUNTS = ("student", "student2", "staff")
+DEMO_PASSWORDS = tuple(name + "-demo" for name in DEMO_ACCOUNTS)
+
+
+def validate_password(password):
+    if (
+        not 12 <= len(password.strip()) <= 256
+        or len(password) > 256
+        or password in DEMO_PASSWORDS
+    ):
+        raise ValueError("Use a unique password of 12 to 256 characters.")
+
+
+def reset_password(username, password):
+    validate_password(password)
+    salt = secrets.token_hex(16)
+    with transaction(True) as c:
+        changed = run(
+            c,
+            "UPDATE users SET salt=:s,password=:p WHERE id=:n",
+            s=salt,
+            p=digest(password, salt),
+            n=username,
+        )
+        if changed.rowcount != 1:
+            raise ValueError("Unknown account.")
+        run(c, "DELETE FROM sessions WHERE owner=:n", n=username)
+
+
 def seed(c):
-    run(
-        c, "INSERT INTO equipment VALUES ('camera','Camera kit') ON CONFLICT DO NOTHING"
-    )
     lock(c)
-    if not one(c, "SELECT version FROM policies"):
-        publish(c, "2000-01-01T00:00:00.000000+00:00", True, True, 8)
     for unit, hours, training, approval in [
+        ("camera", 8, True, True),
         ("tripod", 24, False, False),
         ("oscilloscope", 2, True, True),
     ]:
+        name = EQUIPMENT[unit]
         run(
             c,
-            "INSERT INTO equipment VALUES (:id,:name) ON CONFLICT DO NOTHING",
+            "INSERT INTO training_types VALUES (:id,:n) ON CONFLICT DO NOTHING",
             id=unit,
-            name=EQUIPMENT[unit],
+            n=name,
+        )
+        run(
+            c,
+            "INSERT INTO categories VALUES (:id,:n,:id) ON CONFLICT DO NOTHING",
+            id=unit,
+            n=name,
+        )
+        run(
+            c,
+            "INSERT INTO equipment_units(id,name,category) VALUES (:id,:n,:id) ON CONFLICT DO NOTHING",
+            id=unit,
+            n=name,
         )
         if not one(c, "SELECT version FROM policies WHERE equipment=:id", id=unit):
             publish(
                 c, "2000-01-01T00:00:00.000000+00:00", training, approval, hours, unit
             )
-    for name in ("student", "student2", "staff"):
-        if not one(c, "SELECT id FROM users WHERE id=:n", n=name):
+    production = os.getenv("APP_ENV", "").lower() == "production"
+    for name in DEMO_ACCOUNTS:
+        variable = "LAB_" + name.upper() + "_PASSWORD"
+        password = os.getenv(variable, "" if production else name + "-demo")
+        existing = one(c, "SELECT salt,password FROM users WHERE id=:n", n=name)
+        if production:
+            try:
+                validate_password(password)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Configure a strong {variable} before production startup."
+                ) from exc
+            if existing and any(
+                secrets.compare_digest(
+                    digest(default, existing["salt"]), existing["password"]
+                )
+                for default in DEMO_PASSWORDS
+            ):
+                raise RuntimeError(
+                    f"Reset the stored demo credential with python db.py {name} before production startup."
+                )
+        if not existing:
             salt = secrets.token_hex(16)
-            password = os.environ.get(
-                "LAB_" + name.upper() + "_PASSWORD", name + "-demo"
-            )
             run(
                 c,
-                "INSERT INTO users VALUES (:n,:r,:s,:p)",
+                "INSERT INTO users(id,role,salt,password) VALUES (:n,:r,:s,:p)",
                 n=name,
                 r="staff" if name == "staff" else "student",
                 s=salt,
@@ -160,7 +218,25 @@ def seed(c):
             if name != "staff":
                 run(
                     c,
-                    "INSERT INTO training VALUES (:n,:e)",
+                    "INSERT INTO certifications VALUES (:n,'camera',:e)",
                     n=name,
                     e=stamp(now() + timedelta(days=365)),
                 )
+
+
+if __name__ == "__main__":
+    import argparse
+    from getpass import getpass
+
+    parser = argparse.ArgumentParser(
+        description="Reset a LabAccess password and revoke its sessions."
+    )
+    parser.add_argument("username")
+    args = parser.parse_args()
+    password = getpass("New password: ")
+    if password != getpass("Repeat password: "):
+        parser.error("Passwords differ.")
+    try:
+        reset_password(args.username, password)
+    except ValueError as exc:
+        parser.error(str(exc))
