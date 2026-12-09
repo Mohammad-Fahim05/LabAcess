@@ -51,6 +51,7 @@ class DeskTests(unittest.TestCase):
                 "login_limits",
             ):
                 run(c, "DELETE FROM " + table)
+            run(c, "DELETE FROM users WHERE id IN ('new.learner','new.reviewer')")
             run(c, "DELETE FROM policies WHERE version>1")
             run(c, "DELETE FROM equipment_units WHERE id IN ('P-01','P-02')")
             run(c, "DELETE FROM categories WHERE id='av'")
@@ -486,3 +487,38 @@ class DeskTests(unittest.TestCase):
             send.reset_mock()
             self.assertEqual(process(), 0)
             send.assert_not_called()
+
+    def test_public_registration_creates_untrained_student_session(self):
+        credentials = {"username": "new.learner", "password": "new learner test pass"}
+        with TestClient(app) as client:
+            self.assertEqual(
+                client.post(
+                    "/register", json={**credentials, "role": "staff"}
+                ).status_code,
+                422,
+            )
+            self.assertEqual(
+                client.post("/register", json=credentials).status_code, 201
+            )
+            self.assertEqual(
+                client.get("/me").json(), {"id": "new.learner", "role": "student"}
+            )
+            self.assertEqual(
+                client.post("/register", json=credentials).status_code, 409
+            )
+            camera = self.create(client)
+            self.assertEqual(client.get(camera).json()["status"], "training_required")
+            tripod = self.create(client, {**self.slot, "equipment": "tripod"})
+            client.post(tripod + "/confirm").raise_for_status()
+
+    def test_staff_provisions_reviewer(self):
+        payload = {
+            "username": "new.reviewer",
+            "password": "reviewer test password",
+            "role": "staff",
+        }
+        self.assertEqual(self.a.post("/accounts", json=payload).status_code, 403)
+        self.assertEqual(self.staff.post("/accounts", json=payload).status_code, 201)
+        self.assertEqual(self.staff.post("/accounts", json=payload).status_code, 409)
+        with TestClient(app) as c:
+            self.assertEqual(c.post("/login", json=payload).json()["role"], "staff")

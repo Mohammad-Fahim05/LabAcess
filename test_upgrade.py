@@ -40,3 +40,33 @@ with transaction() as c:
 engine.dispose()
 """
             subprocess.run([sys.executable, "-c", program], env=env, check=True)
+
+    def test_fresh_production_bootstrap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = {
+                **os.environ,
+                "DATABASE_URL": "sqlite:///"
+                + (Path(folder) / "production.db").as_posix(),
+                "APP_ENV": "production",
+                "LAB_STAFF_USER": "lab.admin",
+                "LAB_STAFF_PASSWORD": "",
+            }
+            program = """
+from app import app
+from fastapi.testclient import TestClient
+from db import transaction,run
+import os
+try:
+    with TestClient(app): pass
+except RuntimeError as err:
+    assert 'LAB_STAFF_PASSWORD' in str(err)
+else: raise AssertionError('Missing production credential accepted')
+os.environ['LAB_STAFF_PASSWORD']='production test credential'
+with TestClient(app,base_url='https://testserver') as c:
+    with transaction() as conn:
+        assert run(conn,'SELECT id,role FROM users').all()==[('lab.admin','staff')]
+    assert c.post('/login',json={'username':'lab.admin','password':os.environ['LAB_STAFF_PASSWORD']}).status_code==200
+    assert c.get('/me').json()['role']=='staff'
+    assert 'student-demo' not in c.get('/').text
+"""
+            subprocess.run([sys.executable, "-c", program], env=env, check=True)

@@ -12,7 +12,7 @@ from alembic.config import Config
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
 from starlette.requests import Request as HTTPRequest
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -179,24 +179,72 @@ def login(data: Login, response: Response, request: HTTPRequest):
                 )
             return JSONResponse({"detail": "Invalid credentials."}, status_code=401)
         run(c, "DELETE FROM login_limits WHERE bucket=:b", b=buckets[1][0])
-        token = secrets.token_urlsafe(32)
-        run(c, "DELETE FROM sessions WHERE expires<=:e", e=stamp(now()))
-        run(
-            c,
-            "INSERT INTO sessions VALUES (:t,:n,:e)",
-            t=token_hash(token),
-            n=u["id"],
-            e=stamp(now() + timedelta(hours=8)),
-        )
-        response.set_cookie(
-            "session",
-            token,
-            httponly=True,
-            samesite="strict",
-            max_age=28800,
-            secure=os.getenv("APP_ENV", "").lower() == "production",
-        )
-        return {"id": u["id"], "role": u["role"]}
+        return open_session(c, response, u["id"], u["role"])
+
+
+def open_session(c, response, username, account_role):
+    token = secrets.token_urlsafe(32)
+    run(c, "DELETE FROM sessions WHERE expires<=:e", e=stamp(now()))
+    run(
+        c,
+        "INSERT INTO sessions VALUES (:t,:n,:e)",
+        t=token_hash(token),
+        n=username,
+        e=stamp(now() + timedelta(hours=8)),
+    )
+    response.set_cookie(
+        "session",
+        token,
+        httponly=True,
+        samesite="strict",
+        max_age=28800,
+        secure=os.getenv("APP_ENV", "").lower() == "production",
+    )
+    return {"id": username, "role": account_role}
+
+
+class Account(BaseModel, extra="forbid"):
+    username: str = Field(pattern=r"^[a-z0-9_.]{3,30}$")
+    password: str = Field(min_length=12, max_length=256)
+
+
+class StaffCreatedAccount(Account):
+    role: Literal["student", "staff"] = "student"
+
+
+def insert_account(c, data, account_role):
+    from db import validate_password
+
+    try:
+        validate_password(data.password)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    salt = secrets.token_hex(16)
+    created = run(
+        c,
+        "INSERT INTO users(id,role,salt,password) VALUES (:n,:r,:s,:p) ON CONFLICT(id) DO NOTHING",
+        n=data.username,
+        r=account_role,
+        s=salt,
+        p=digest(data.password, salt),
+    )
+    if not created.rowcount:
+        raise HTTPException(409, "That username is taken.")
+
+
+@app.post("/register", status_code=201)
+def register(data: Account, response: Response):
+    with transaction(True) as c:
+        insert_account(c, data, "student")
+        return open_session(c, response, data.username, "student")
+
+
+@app.post("/accounts", status_code=201)
+def create_account(data: StaffCreatedAccount, u=Depends(user)):
+    role(u, "staff")
+    with transaction(True) as c:
+        insert_account(c, data, data.role)
+    return {"id": data.username, "role": data.role}
 
 
 @app.post("/logout")
@@ -214,11 +262,6 @@ def me(u=Depends(user)):
 
 @app.get("/")
 def home():
-    if os.getenv("APP_ENV", "").lower() == "production":
-        page = (ROOT / "index.html").read_text(encoding="utf-8")
-        start = page.index('<details id="demoAccounts">')
-        end = page.index("</details>", start) + len("</details>")
-        return HTMLResponse(page[:start] + page[end:])
     return FileResponse(ROOT / "index.html")
 
 

@@ -13,10 +13,6 @@ services:
           property: connectionString
       - key: LAB_STAFF_PASSWORD
         sync: false
-      - key: LAB_STUDENT_PASSWORD
-        sync: false
-      - key: LAB_STUDENT2_PASSWORD
-        sync: false
 databases:
   - name: labaccess-db
     plan: free

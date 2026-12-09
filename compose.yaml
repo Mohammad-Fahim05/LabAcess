@@ -18,6 +18,7 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-development}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      LAB_STAFF_USER: ${LAB_STAFF_USER:-staff}
       LAB_STAFF_PASSWORD: ${LAB_STAFF_PASSWORD:-staff-demo}
       LAB_STUDENT_PASSWORD: ${LAB_STUDENT_PASSWORD:-student-demo}
       LAB_STUDENT2_PASSWORD: ${LAB_STUDENT2_PASSWORD:-student2-demo}

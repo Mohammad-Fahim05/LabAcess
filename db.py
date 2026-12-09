@@ -1,5 +1,6 @@
 """Shared transaction boundary, initial schema and synthetic fixtures."""
 
+import re
 import hashlib
 import os
 import secrets
@@ -185,17 +186,11 @@ def seed(c):
                 c, "2000-01-01T00:00:00.000000+00:00", training, approval, hours, unit
             )
     production = os.getenv("APP_ENV", "").lower() == "production"
-    for name in DEMO_ACCOUNTS:
-        variable = "LAB_" + name.upper() + "_PASSWORD"
-        password = os.getenv(variable, "" if production else name + "-demo")
-        existing = one(c, "SELECT salt,password FROM users WHERE id=:n", n=name)
-        if production:
-            try:
-                validate_password(password)
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"Configure a strong {variable} before production startup."
-                ) from exc
+    if production:
+        for demo_name in DEMO_ACCOUNTS:
+            existing = one(
+                c, "SELECT salt,password FROM users WHERE id=:n", n=demo_name
+            )
             if existing and any(
                 secrets.compare_digest(
                     digest(default, existing["salt"]), existing["password"]
@@ -203,19 +198,45 @@ def seed(c):
                 for default in DEMO_PASSWORDS
             ):
                 raise RuntimeError(
-                    f"Reset the stored demo credential with python db.py {name} before production startup."
+                    f"Reset the stored demo credential with python db.py {demo_name} before production startup."
                 )
+        if one(c, "SELECT id FROM users WHERE role='staff'"):
+            return
+        name = os.getenv("LAB_STAFF_USER", "staff").lower()
+        password = os.getenv("LAB_STAFF_PASSWORD", "")
+        if not re.fullmatch(r"[a-z0-9_.]{3,30}", name):
+            raise RuntimeError("Configure a valid LAB_STAFF_USER.")
+        try:
+            validate_password(password)
+        except ValueError as exc:
+            raise RuntimeError(
+                "Configure a strong LAB_STAFF_PASSWORD before first production startup."
+            ) from exc
+        if one(c, "SELECT id FROM users WHERE id=:n", n=name):
+            raise RuntimeError("Bootstrap staff username is already assigned.")
+        accounts = [(name, "staff", password)]
+    else:
+        accounts = [
+            (
+                name,
+                "staff" if name == "staff" else "student",
+                os.getenv("LAB_" + name.upper() + "_PASSWORD", name + "-demo"),
+            )
+            for name in DEMO_ACCOUNTS
+        ]
+    for name, account_role, password in accounts:
+        existing = one(c, "SELECT id FROM users WHERE id=:n", n=name)
         if not existing:
             salt = secrets.token_hex(16)
             run(
                 c,
                 "INSERT INTO users(id,role,salt,password) VALUES (:n,:r,:s,:p)",
                 n=name,
-                r="staff" if name == "staff" else "student",
+                r=account_role,
                 s=salt,
                 p=digest(password, salt),
             )
-            if name != "staff":
+            if account_role == "student":
                 run(
                     c,
                     "INSERT INTO certifications VALUES (:n,'camera',:e)",
